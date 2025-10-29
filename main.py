@@ -5,7 +5,7 @@ import csv
 from datetime import datetime
 from colorama import Fore, Style, init
 import json
-# import os
+import os
 
 def load_preset(preset_name, filename="presets.json"):
     # if not os.path.exists(filename):
@@ -210,7 +210,7 @@ def main():
     parser.add_argument("--price-range", choices=["cheap", "normal", "expensive"], help="Filter by price category")
     parser.add_argument("--list-types", action="store_true", help="List available train types in response and exit")
     parser.add_argument("--preset", help="Name of preset from presets.json")
-    # parser.add_argument("--list-presets", action="store_true", help="List all available presets from presets.json and exit")
+    parser.add_argument("--list-presets", action="store_true", help="List all available presets from presets.json and exit")
 
     args = parser.parse_args()
 
@@ -227,6 +227,19 @@ def main():
             if getattr(args, arg_key) is None:
                 setattr(args, arg_key, value)
     
+
+    if args.list_presets:
+        if not os.path.exists("presets.json"):
+            print("No presets.json found.")
+            return
+        with open("presets.json", encoding="utf-8") as f:
+            data = json.load(f)
+        print("Available presets:")
+        for name, values in data.items():
+            pretty = ", ".join(f"{k}={v}" for k, v in values.items())
+            print(f"  {name}: {pretty}")
+        return
+
 
     # Validation
     if not args.from_city or not args.to_city or not args.date:
