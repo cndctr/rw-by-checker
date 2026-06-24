@@ -1,3 +1,7 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "rw-by-checker"
 version = "0.1.0"
@@ -8,8 +12,11 @@ requires-python = ">=3.11"
 dependencies = [
     "requests",
     "beautifulsoup4",
-	"colorama"
+    "colorama",
 ]
 
-[tool.uv]
-# uv will manage venv and lock
+[project.scripts]
+rw-by-checker = "rw_by_checker.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["rw_by_checker"]

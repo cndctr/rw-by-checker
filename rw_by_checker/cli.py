@@ -4,14 +4,16 @@ from bs4 import BeautifulSoup
 import csv
 from datetime import datetime
 from colorama import Fore, Style, init
+from pathlib import Path
 import json
 import os
 
+DATA_DIR = Path(__file__).parent / "data"
+
+
 def load_preset(preset_name, filename="presets.json"):
-    # if not os.path.exists(filename):
-    #     print(f"Preset file {filename} not found.")
-    #     return None
-    with open(filename, encoding="utf-8") as f:
+    filepath = DATA_DIR / filename
+    with open(filepath, encoding="utf-8") as f:
         data = json.load(f)
     return data.get(preset_name)
 
@@ -19,8 +21,9 @@ def load_preset(preset_name, filename="presets.json"):
 init(autoreset=True)
 
 def load_city_codes(filename="cities.csv"):
+    filepath = DATA_DIR / filename
     codes = {}
-    with open(filename, newline="", encoding="utf-8") as f:
+    with open(filepath, newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
             codes[row["City_alias"]] = row
@@ -72,7 +75,6 @@ def parse_trains(html, filter_types=None, filter_selling=None):
             t_name = t.select_one(".sch-table__t-name").text.strip() or "Неизвестный тип"
             qty = t.select_one("a span").text.strip()
 
-            # collect all numeric prices
             raw_costs = [c.text.strip() for c in t.select(".ticket-cost")]
             price_values = [parse_price_value(c) for c in raw_costs if parse_price_value(c) is not None]
             min_price = min(price_values) if price_values else None
@@ -174,7 +176,6 @@ def print_trains_grouped(trains):
             continue
         print(f"\n=== {section} ===")
         for t in items:
-            # Header color
             if t["train_type"] in ("international", "regional_business"):
                 header_color = Fore.BLUE + Style.BRIGHT
             else:
@@ -221,18 +222,18 @@ def main():
         if not preset_data:
             print(f"Preset '{args.preset}' not found.")
             return
-        # Merge preset values into args if missing
         for key, value in preset_data.items():
             arg_key = key.replace("-", "_")
             if getattr(args, arg_key) is None:
                 setattr(args, arg_key, value)
-    
+
 
     if args.list_presets:
-        if not os.path.exists("presets.json"):
+        presets_path = DATA_DIR / "presets.json"
+        if not presets_path.exists():
             print("No presets.json found.")
             return
-        with open("presets.json", encoding="utf-8") as f:
+        with open(presets_path, encoding="utf-8") as f:
             data = json.load(f)
         print("Available presets:")
         for name, values in data.items():
@@ -241,7 +242,6 @@ def main():
         return
 
 
-    # Validation
     if not args.from_city or not args.to_city or not args.date:
         print("Error: --from, --to and --date are required (either directly or via preset).")
         return
