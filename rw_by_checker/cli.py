@@ -7,8 +7,24 @@ from colorama import Fore, Style, init
 from pathlib import Path
 import json
 import os
+import re
+import sys
 
-DATA_DIR = Path(__file__).parent / "data"
+
+def _resolve_data_dir() -> Path:
+    # Frozen (PyInstaller onefile/onedir): data is unpacked under
+    # sys._MEIPASS, not next to cli.py in the source tree.
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bundled = Path(meipass) / "rw_by_checker" / "data"
+            if bundled.is_dir():
+                return bundled
+        return Path(sys.executable).parent / "data"
+    return Path(__file__).parent / "data"
+
+
+DATA_DIR = _resolve_data_dir()
 
 
 def load_preset(preset_name, filename="presets.json"):
@@ -70,9 +86,47 @@ def parse_trains(html, filter_types=None, filter_selling=None):
         dep_station = row.select_one(".train-from-name").text.strip()
         arr_station = row.select_one(".train-to-name").text.strip()
 
+        # classservice codes (2П, 2Ж, ...) from the embedded price_multi
+        # blob, order-aligned with the .sch-table__t-items below; needed
+        # to match tariffs returned by the car_places endpoint.
+        t_items = row.select(".sch-table__t-item.has-quant")
+        blob_el = row.select_one("input.js-sch-item-route")
+        classservices = (
+            re.findall(r's:12:"classservice";s:\d+:"([^"]*)"', blob_el.get("value") or "")
+            if blob_el else []
+        )
+        if len(classservices) != len(t_items):
+            classservices = [None] * len(t_items)
+
+        # Station exp codes for the car_places endpoint (data-train-info).
+        from_code = to_code = None
+        wrap = row.find_parent(class_="sch-table__row-wrap")
+        if wrap and wrap.get("data-train-info"):
+            try:
+                info = json.loads(wrap["data-train-info"])
+                from_code, to_code = info.get("from"), info.get("to")
+            except (json.JSONDecodeError, TypeError):
+                pass
+
         tickets = []
-        for t in row.select(".sch-table__t-item.has-quant"):
-            t_name = t.select_one(".sch-table__t-name").text.strip() or "Неизвестный тип"
+        last_name_by_car_type = {}
+        for idx, t in enumerate(t_items):
+            # Empty .sch-table__t-name = next service class within the same
+            # car-type (e.g. 722Б: 2Ю named Сидячий, then 2Р/2Ж unnamed),
+            # so inherit the last shown name for that data-car-type.
+            anchor = t.select_one("a.sch-table__t-quant")
+            car_type = anchor.get("data-car-type") if anchor else None
+            raw_name = t.select_one(".sch-table__t-name").text.strip()
+            if raw_name:
+                last_name_by_car_type[car_type] = raw_name
+            t_name = raw_name or last_name_by_car_type.get(car_type) or "Неизвестный тип"
+            # <i class="quantity-tag svg-tag-special"> inside the quantity
+            # link means this aggregated entry *contains* wheelchair
+            # places (is_special=1 in price_multi). The SSR page merges
+            # the normal and disabled tariffs of the same classservice
+            # into one entry, so the split is resolved later via the
+            # car_places endpoint (resolve_special_tickets).
+            special = t.select_one("i.svg-tag-special") is not None
             qty = t.select_one("a span").text.strip()
 
             raw_costs = [c.text.strip() for c in t.select(".ticket-cost")]
@@ -80,11 +134,12 @@ def parse_trains(html, filter_types=None, filter_selling=None):
             min_price = min(price_values) if price_values else None
 
             currencies = [c.text.strip() for c in t.select(".ticket-currency")]
+            currency = ""
             if raw_costs:
                 price_str = "/".join(raw_costs)
                 if currencies:
-                    uniq_cur = "/".join(sorted(set(currencies)))
-                    price_str = f"{price_str} {uniq_cur}"
+                    currency = "/".join(sorted(set(currencies)))
+                    price_str = f"{price_str} {currency}"
             else:
                 price_str = "—"
 
@@ -93,6 +148,12 @@ def parse_trains(html, filter_types=None, filter_selling=None):
                 "seats": qty,
                 "price": price_str,
                 "min_price": min_price,
+                "special": special,
+                "has_special": False,
+                "currency": currency,
+                "classservice": classservices[idx],
+                "car_type": car_type,
+                "from_time_unix": anchor.get("data-from-time-unix") if anchor else None,
             })
 
 
@@ -104,9 +165,102 @@ def parse_trains(html, filter_types=None, filter_selling=None):
             "arr_time": arr_time,
             "departure": f"{dep_time} {dep_station}",
             "arrival": f"{arr_time} {arr_station}",
+            "from_code": from_code,
+            "to_code": to_code,
             "tickets": tickets
         })
     return trains
+
+def _fetch_car_place_tariffs(train, ticket, date_str, cache):
+    key = (train["number"], ticket["car_type"], ticket["from_time_unix"])
+    if key not in cache:
+        tariffs = None
+        if train.get("from_code") and train.get("to_code") and ticket.get("from_time_unix"):
+            try:
+                resp = requests.get(
+                    "https://pass.rw.by/ru/ajax/route/car_places/",
+                    params={
+                        "from": train["from_code"],
+                        "to": train["to_code"],
+                        "date": date_str,
+                        "train_number": train["number"],
+                        "car_type": ticket["car_type"],
+                        "apply_modificator": "",
+                        "from_time": ticket["from_time_unix"],
+                    },
+                    timeout=15,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                if isinstance(data, dict) and isinstance(data.get("tariffs"), list):
+                    tariffs = data["tariffs"]
+            except (requests.RequestException, ValueError):
+                tariffs = None
+        cache[key] = tariffs
+    return cache[key]
+
+
+def resolve_special_tickets(trains, date_str):
+    """Split SSR-aggregated special entries into buyable vs disabled-only.
+
+    The search page merges the normal and wheelchair tariffs of one
+    classservice into a single entry flagged with svg-tag-special
+    (e.g. 862Б: 157 = 143 buyable 2П + 14 disabled 2П). The car_places
+    endpoint the site modal uses returns them as separate tariffs, so
+    match by classservice/typeAbbr and split the seat count. On any
+    mismatch keep the entry whole, flagged has_special (mixed).
+    """
+    cache = {}
+    for train in trains:
+        resolved = []
+        for ticket in train["tickets"]:
+            if not ticket["special"]:
+                resolved.append(ticket)
+                continue
+
+            tariffs = _fetch_car_place_tariffs(train, ticket, date_str, cache)
+            matched = [
+                t for t in (tariffs or [])
+                if ticket["classservice"] and t.get("typeAbbr") == ticket["classservice"]
+            ]
+            sides = [
+                ([t for t in matched if not t.get("is_car_for_disabled")], False),
+                ([t for t in matched if t.get("is_car_for_disabled")], True),
+            ]
+            counts = [
+                sum(c.get("totalPlaces") or 0 for t in side for c in t.get("cars") or [])
+                for side, _ in sides
+            ]
+            try:
+                total = int(ticket["seats"])
+            except ValueError:
+                total = None
+
+            if total is None or sum(counts) != total or not any(counts):
+                resolved.append({**ticket, "special": False, "has_special": True})
+                continue
+
+            for (side_tariffs, is_special), count in zip(sides, counts):
+                if not count:
+                    continue
+                prices = [t.get("price_byn") for t in side_tariffs if t.get("price_byn")]
+                price_values = [v for v in (parse_price_value(p) for p in prices) if v is not None]
+                price_str = ticket["price"]
+                min_price = ticket["min_price"]
+                if prices:
+                    price_str = prices[0] + (f" {ticket['currency']}" if ticket["currency"] else "")
+                    min_price = min(price_values) if price_values else None
+                resolved.append({
+                    **ticket,
+                    "seats": str(count),
+                    "price": price_str,
+                    "min_price": min_price,
+                    "special": is_special,
+                    "has_special": False,
+                })
+        train["tickets"] = resolved
+    return trains
+
 
 def filter_by_price_range(trains, price_range):
     if not price_range:
@@ -188,20 +342,39 @@ def print_trains_grouped(trains):
             )
             if t["selling"] == "false":
                 header += " ❌"
+            buyable = [tk for tk in t["tickets"] if not tk["special"]]
+            special_tickets = [tk for tk in t["tickets"] if tk["special"]]
+            if special_tickets and not buyable:
+                header += " ♿ только спец. места"
             print(f"{header_color}{header}{Style.RESET_ALL}")
 
-            for ticket in t["tickets"]:
+            for ticket in buyable:
                 if ticket["type"] == "Сидячий":
                     ticket_color = Fore.GREEN + Style.BRIGHT
                 else:
                     ticket_color = Style.RESET_ALL
 
+                mixed = " ♿ вкл. спец. места" if ticket.get("has_special") else ""
                 print(
                     f"  {ticket_color}{ticket['type']}: "
-                    f"{ticket['seats']} мест, {ticket['price']}{Style.RESET_ALL}"
+                    f"{ticket['seats']} мест, {ticket['price']}{Style.RESET_ALL}{mixed}"
                 )
 
+            if special_tickets:
+                print(f"  {Fore.YELLOW}♿ Спец. места (не продаются):{Style.RESET_ALL}")
+                for ticket in special_tickets:
+                    print(
+                        f"    {ticket['type']}: "
+                        f"{ticket['seats']} мест, {ticket['price']}"
+                    )
+
 def main():
+    # Windows consoles may default to cp866/cp1251; output contains
+    # Russian text and emoji. Fail soft on non-reconfigurable streams.
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
     parser = argparse.ArgumentParser(description="RW.BY train seat checker")
     parser.add_argument("--from-city", dest="from_city", help="From city alias (see cities.csv)")
     parser.add_argument("--to-city", dest="to_city", help="To city alias (see cities.csv)")
@@ -268,6 +441,7 @@ def main():
             filter_types = set(t.strip() for t in args.train_types.split(","))
 
     trains = parse_trains(resp.text, filter_types=filter_types, filter_selling=args.selling)
+    trains = resolve_special_tickets(trains, args.date)
     trains = filter_by_price_range(trains, args.price_range)
 
     if not trains:

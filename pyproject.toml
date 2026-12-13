@@ -18,5 +18,10 @@ dependencies = [
 [project.scripts]
 rw-by-checker = "rw_by_checker.cli:main"
 
+[dependency-groups]
+dev = [
+    "pyinstaller>=6",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["rw_by_checker"]
